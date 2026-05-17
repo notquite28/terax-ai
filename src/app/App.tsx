@@ -22,6 +22,7 @@ import {
   AiMiniWindow,
   getAllKeys,
   hasAnyKey,
+  refreshChatGPTStatus,
   SelectionAskAi,
   useChatStore,
 } from "@/modules/ai";
@@ -232,7 +233,8 @@ export default function App() {
     (lmstudioBaseURL.trim().length > 0 && lmstudioModelId.trim().length > 0) ||
     (openaiCompatibleBaseURL.trim().length > 0 &&
       openaiCompatibleModelId.trim().length > 0);
-  const hasComposer = hasAnyKey(apiKeys) || hasLocalModel;
+  const chatgptConnected = useChatStore((s) => s.chatgptConnected);
+  const hasComposer = hasAnyKey(apiKeys) || hasLocalModel || chatgptConnected;
 
   const [keysLoaded, setKeysLoaded] = useState(false);
   useEffect(() => {
@@ -243,11 +245,16 @@ export default function App() {
         setApiKeys(keys);
         setKeysLoaded(true);
       });
+      void refreshChatGPTStatus();
     };
     reload();
+    const statusTimer = window.setInterval(() => {
+      void refreshChatGPTStatus();
+    }, 5 * 60 * 1000);
     const unlistenP = onKeysChanged(reload);
     return () => {
       alive = false;
+      window.clearInterval(statusTimer);
       void unlistenP.then((fn) => fn());
     };
   }, [setApiKeys]);

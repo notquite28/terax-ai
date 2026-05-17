@@ -20,9 +20,11 @@ import {
   type ProviderId,
 } from "@/modules/ai/config";
 import { clearKey, getAllKeys, setKey } from "@/modules/ai/lib/keyring";
+import { getOAuthCredentials } from "@/modules/ai/lib/oauth-storage";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import {
   emitKeysChanged,
+  onKeysChanged,
   setAutocompleteEnabled,
   setAutocompleteModelId,
   setAutocompleteProvider,
@@ -42,12 +44,14 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { useEffect, useMemo, useState } from "react";
 import { ProviderIcon } from "../components/ProviderIcon";
 import { ProviderKeyCard } from "../components/ProviderKeyCard";
+import { ChatGPTOAuthCard } from "../components/ChatGPTOAuthCard";
 import { SectionHeader } from "../components/SectionHeader";
 
 type KeysMap = Record<ProviderId, string | null>;
 
 export function ModelsSection() {
   const [keys, setKeys] = useState<KeysMap | null>(null);
+  const [chatgptConnected, setChatgptConnected] = useState(false);
   const defaultModel = usePreferencesStore((s) => s.defaultModelId);
   const lmstudioModelId = usePreferencesStore((s) => s.lmstudioModelId);
   const openaiCompatModelId = usePreferencesStore(
@@ -55,7 +59,22 @@ export function ModelsSection() {
   );
 
   useEffect(() => {
-    void getAllKeys().then(setKeys);
+    let alive = true;
+    const reload = () => {
+      void getAllKeys().then((nextKeys) => {
+        if (alive) setKeys(nextKeys);
+      });
+      void getOAuthCredentials(true).then((creds) => {
+        if (alive) setChatgptConnected(!!creds);
+      });
+    };
+
+    reload();
+    const unlistenP = onKeysChanged(reload);
+    return () => {
+      alive = false;
+      void unlistenP.then((fn) => fn());
+    };
   }, []);
 
   const onSave = async (provider: ProviderId, value: string) => {
@@ -76,7 +95,10 @@ export function ModelsSection() {
 
   const cloudProviders = PROVIDERS.filter(
     (p) =>
-      providerNeedsKey(p.id) && p.id !== "lmstudio" && p.id !== "openai-compatible",
+      providerNeedsKey(p.id) &&
+      p.id !== "lmstudio" &&
+      p.id !== "openai-compatible" &&
+      p.id !== "chatgpt",
   );
   const configuredCount = cloudProviders.filter((p) => !!keys[p.id]).length;
 
@@ -90,6 +112,7 @@ export function ModelsSection() {
       <DefaultModelBlock
         defaultModel={defaultModel}
         keys={keys}
+        chatgptConnected={chatgptConnected}
         lmstudioModelId={lmstudioModelId}
         openaiCompatModelId={openaiCompatModelId}
       />
@@ -112,6 +135,7 @@ export function ModelsSection() {
             />
           ))}
         </div>
+        <ChatGPTOAuthCard />
       </div>
 
       <LocalModelsBlock />
@@ -122,7 +146,7 @@ export function ModelsSection() {
         onClearKey={() => onClear("openai-compatible")}
       />
 
-      <AutocompleteBlock keys={keys} />
+      <AutocompleteBlock keys={keys} chatgptConnected={chatgptConnected} />
     </div>
   );
 }
@@ -130,11 +154,13 @@ export function ModelsSection() {
 function DefaultModelBlock({
   defaultModel,
   keys,
+  chatgptConnected,
   lmstudioModelId,
   openaiCompatModelId,
 }: {
   defaultModel: ModelId;
   keys: KeysMap;
+  chatgptConnected: boolean;
   lmstudioModelId: string;
   openaiCompatModelId: string;
 }) {
@@ -144,8 +170,25 @@ function DefaultModelBlock({
     if (modelId === "lmstudio-local") return !!lmstudioModelId.trim();
     if (modelId === "openai-compatible-custom")
       return !!openaiCompatModelId.trim();
+    if (providerId === "chatgpt") return chatgptConnected;
     return providerNeedsKey(providerId) ? !!keys[providerId] : true;
   };
+
+  // Sort providers: configured (have key or are keyless) first, unconfigured last.
+  const sortedProviders = useMemo(() => {
+    const configured: typeof PROVIDERS[number][] = [];
+    const unconfigured: typeof PROVIDERS[number][] = [];
+    for (const p of PROVIDERS) {
+      const hasKey =
+        p.id === "chatgpt"
+          ? chatgptConnected
+          : providerNeedsKey(p.id)
+            ? !!keys[p.id]
+            : true;
+      (hasKey ? configured : unconfigured).push(p);
+    }
+    return [...configured, ...unconfigured];
+  }, [chatgptConnected, keys]);
 
   return (
     <div className="flex flex-col gap-2">
@@ -177,10 +220,15 @@ function DefaultModelBlock({
           className="min-w-[280px] p-1"
         >
           <div className="max-h-[240px] overflow-y-auto overscroll-contain pr-1">
-            {PROVIDERS.map((p) => {
+            {sortedProviders.map((p) => {
               const models = MODELS.filter((x) => x.provider === p.id);
               if (models.length === 0) return null;
-              const hasKey = providerNeedsKey(p.id) ? !!keys[p.id] : true;
+              const hasKey =
+                p.id === "chatgpt"
+                  ? chatgptConnected
+                  : providerNeedsKey(p.id)
+                    ? !!keys[p.id]
+                    : true;
               return (
                 <div key={p.id} className="px-1 pt-1.5 first:pt-1">
                   <div className="mb-0.5 flex items-center gap-1.5 px-2 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
@@ -188,7 +236,7 @@ function DefaultModelBlock({
                     <span>{p.label}</span>
                     {!hasKey ? (
                       <span className="ml-auto text-[9.5px] normal-case tracking-normal text-muted-foreground/70">
-                        no key
+                        {p.id === "chatgpt" ? "not connected" : "no key"}
                       </span>
                     ) : null}
                   </div>
@@ -484,7 +532,13 @@ function OpenAICompatibleBlock({
   );
 }
 
-function AutocompleteBlock({ keys }: { keys: KeysMap }) {
+function AutocompleteBlock({
+  keys,
+  chatgptConnected,
+}: {
+  keys: KeysMap;
+  chatgptConnected: boolean;
+}) {
   const enabled = usePreferencesStore((s) => s.autocompleteEnabled);
   const provider = usePreferencesStore((s) => s.autocompleteProvider);
   const modelId = usePreferencesStore((s) => s.autocompleteModelId);
@@ -503,11 +557,14 @@ function AutocompleteBlock({ keys }: { keys: KeysMap }) {
     void setAutocompleteModelId(id);
   };
 
-  const hasKey = providerSupportsKey(provider)
-    ? providerNeedsKey(provider)
-      ? !!keys[provider]
-      : true
-    : true;
+  const hasKey =
+    provider === "chatgpt"
+      ? chatgptConnected
+      : providerSupportsKey(provider)
+        ? providerNeedsKey(provider)
+          ? !!keys[provider]
+          : true
+        : true;
 
   // Group eligible models by provider for the dropdown.
   const grouped = useMemo(() => {
@@ -566,7 +623,12 @@ function AutocompleteBlock({ keys }: { keys: KeysMap }) {
               {PROVIDERS.map((p) => {
                 const list = grouped.get(p.id);
                 if (!list || list.length === 0) return null;
-                const pHasKey = providerNeedsKey(p.id) ? !!keys[p.id] : true;
+                const pHasKey =
+                  p.id === "chatgpt"
+                    ? chatgptConnected
+                    : providerNeedsKey(p.id)
+                      ? !!keys[p.id]
+                      : true;
                 return (
                   <div key={p.id} className="px-1 pt-1.5 first:pt-1">
                     <div className="mb-0.5 flex items-center gap-1.5 px-2 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
@@ -574,7 +636,7 @@ function AutocompleteBlock({ keys }: { keys: KeysMap }) {
                       <span>{p.label}</span>
                       {!pHasKey ? (
                         <span className="ml-auto text-[9.5px] normal-case tracking-normal text-muted-foreground/70">
-                          no key
+                          {p.id === "chatgpt" ? "not connected" : "no key"}
                         </span>
                       ) : null}
                     </div>
@@ -605,8 +667,9 @@ function AutocompleteBlock({ keys }: { keys: KeysMap }) {
 
         {!hasKey ? (
           <span className="text-[10.5px] text-amber-500">
-            No API key configured for {getProvider(provider).label}. Add one
-            above.
+            {provider === "chatgpt"
+              ? "ChatGPT is not connected. Connect it above."
+              : `No API key configured for ${getProvider(provider).label}. Add one above.`}
           </span>
         ) : null}
       </div>

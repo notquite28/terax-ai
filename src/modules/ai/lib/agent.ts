@@ -21,6 +21,7 @@ import { buildTools, type ToolContext } from "../tools/tools";
 import { compactModelMessagesDetailed } from "./compact";
 import type { ProviderKeys } from "./keyring";
 import { createProxyFetch } from "./proxyFetch";
+import { redactSensitive } from "./redact";
 
 const localProxyFetch = createProxyFetch({ allowPrivateNetwork: true });
 
@@ -63,7 +64,18 @@ export type BuildModelOptions = {
   openaiCompatibleBaseURL?: string;
 };
 
+const MODEL_CACHE_CAP = 32;
 const modelCache = new Map<string, LanguageModel>();
+
+function cacheModel(key: string, model: LanguageModel): void {
+  if (modelCache.has(key)) modelCache.delete(key);
+  modelCache.set(key, model);
+  while (modelCache.size > MODEL_CACHE_CAP) {
+    const oldest = modelCache.keys().next().value;
+    if (!oldest) break;
+    modelCache.delete(oldest);
+  }
+}
 
 export async function buildLanguageModel(
   provider: ProviderId,
@@ -81,7 +93,11 @@ export async function buildLanguageModel(
   const compatURL = options.openaiCompatibleBaseURL ?? "";
   const cacheKey = `${provider} ${key} ${resolvedModelId} ${lmstudioURL} ${compatURL}`;
   const hit = modelCache.get(cacheKey);
-  if (hit) return hit;
+  if (hit) {
+    modelCache.delete(cacheKey);
+    modelCache.set(cacheKey, hit);
+    return hit;
+  }
 
   let built: LanguageModel;
   switch (provider) {
@@ -165,12 +181,137 @@ export async function buildLanguageModel(
       })(resolvedModelId);
       break;
     }
+    case "chatgpt": {
+      // OAuth-based provider — get fresh access token, route through proxy.
+      const { getValidOAuthCredentials } = await import("./oauth-storage");
+
+      const credentials = await getValidOAuthCredentials();
+      if (!credentials) {
+        throw new Error(
+          "ChatGPT session expired. Open Settings → Models to log in again.",
+        );
+      }
+      const accessToken = credentials.access;
+      const accountId = credentials.accountId;
+
+      // The Codex API at chatgpt.com/backend-api/codex/responses requires:
+      // 1. `instructions` for the system prompt (NOT `input` with role:developer)
+      // 2. `store: false`
+      // 3. Specific headers: OpenAI-Beta, chatgpt-account-id, originator
+      //
+      // @ai-sdk/openai's Responses model puts system messages into the `input`
+      // array as role:developer, which the Codex API rejects with
+      // "Instructions are required". We intercept the fetch to rewrite the body.
+      const { createOpenAI } = await import("@ai-sdk/openai");
+
+      // Map Terax model IDs to Codex API model IDs.
+      const CODEX_MODEL_MAP: Record<string, string> = {
+        "chatgpt-codex": "gpt-5.5",
+        "chatgpt-codex-mini": "gpt-5.3-codex",
+      };
+      const apiModelId = CODEX_MODEL_MAP[resolvedModelId] ?? resolvedModelId;
+
+      const codexFetch = async (
+        input: RequestInfo | URL,
+        init?: RequestInit,
+      ): Promise<Response> => {
+        const bodyText =
+          typeof init?.body === "string"
+            ? init.body
+            : init?.body
+              ? await new Response(init.body).text()
+              : undefined;
+
+        let modifiedBody = bodyText;
+        if (bodyText) {
+          try {
+            const parsed = JSON.parse(bodyText);
+            if (Array.isArray(parsed.input)) {
+              // Extract system/developer messages from input → instructions
+              const instructions: string[] = [];
+              const filteredInput = parsed.input.filter((item: unknown) => {
+                if (
+                  typeof item === "object" &&
+                  item !== null &&
+                  "role" in item &&
+                  (item.role === "developer" || item.role === "system")
+                ) {
+                  instructions.push(
+                    typeof (item as Record<string, unknown>).content === "string"
+                      ? ((item as Record<string, unknown>).content as string)
+                      : JSON.stringify((item as Record<string, unknown>).content),
+                  );
+                  return false;
+                }
+                return true;
+              });
+
+              if (instructions.length > 0) {
+                parsed.instructions = instructions.join("\n\n");
+              }
+              const noRefs = filteredInput.filter(
+                (item: unknown) =>
+                  !(
+                    typeof item === "object" &&
+                    item !== null &&
+                    "type" in item &&
+                    (item as Record<string, unknown>).type === "item_reference"
+                  ),
+              );
+
+              // Do not filter `function_call_output` entries here. In multi-step
+              // runs, the matching `function_call` can live in earlier conversation
+              // state and may not be present in the current request payload. Dropping
+              // those outputs silently loses tool results and can make the agent loop.
+              parsed.input = noRefs;
+
+              parsed.store = false;
+              parsed.include = ["reasoning.encrypted_content"];
+
+              modifiedBody = JSON.stringify(parsed);
+            }
+          } catch {
+            // Not JSON — pass through unchanged
+          }
+        }
+
+        const resp = await localProxyFetch(input, {
+          ...init,
+          body: modifiedBody,
+        });
+
+        if (!resp.ok) {
+          const text = await resp.clone().text().catch(() => "");
+          console.error(
+            `[Codex] API error ${resp.status}:`,
+            redactSensitive(text).slice(0, 500),
+          );
+        }
+
+        return resp;
+      };
+
+      built = createOpenAI({
+        baseURL: "https://chatgpt.com/backend-api/codex",
+        apiKey: accessToken,
+        headers: {
+          ...(accountId ? { "chatgpt-account-id": accountId } : {}),
+          "originator": "terax",
+          "OpenAI-Beta": "responses=experimental",
+          "accept": "text/event-stream",
+        },
+        fetch: codexFetch,
+      })(apiModelId);
+
+      // Do NOT cache — access tokens rotate frequently (hourly).
+      return built;
+    }
     default: {
       const _exhaustive: never = provider;
       throw new Error(`Unsupported provider: ${_exhaustive as ProviderId}`);
     }
   }
-  modelCache.set(cacheKey, built);
+  cacheModel(cacheKey, built);
   return built;
 }
 
@@ -324,6 +465,8 @@ export async function runAgentStream(opts: RunAgentOptions) {
 
   const finalMessages = applyCacheBreakpoints(messages, provider);
 
+  const isChatGPT = provider === "chatgpt";
+
   let stepsSeen = 0;
   return streamText({
     model,
@@ -331,6 +474,9 @@ export async function runAgentStream(opts: RunAgentOptions) {
     tools: buildTools(opts.toolContext),
     stopWhen: stepCountIs(MAX_AGENT_STEPS),
     abortSignal: opts.abortSignal,
+    ...(isChatGPT
+      ? { providerOptions: { openai: { store: false } } }
+      : undefined),
     onStepFinish: (step) => {
       stepsSeen++;
       if (opts.onStep) {

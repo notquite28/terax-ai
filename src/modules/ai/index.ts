@@ -19,6 +19,7 @@ export {
   getActiveProviderKey,
   getOrCreateChat,
   hasKeyForModel,
+  refreshChatGPTStatus,
   sendMessage,
   stop,
   useChatStore,

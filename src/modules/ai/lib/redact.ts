@@ -10,6 +10,10 @@ const PATTERNS: Array<{ kind: string; re: RegExp }> = [
   { kind: "jwt", re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g },
   { kind: "bearer", re: /\bBearer\s+[A-Za-z0-9._-]{20,}/g },
   {
+    kind: "sensitive-json",
+    re: /(["']?(?:access_token|refresh_token|authorization|cookie|set-cookie)["']?\s*[:=]\s*["']?)([^"'\s,};&]+)/gi,
+  },
+  {
     kind: "env-assign",
     re: /\b((?:[A-Z][A-Z0-9_]*)?(?:API[_-]?KEY|SECRET(?:[_-]?KEY)?|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET)[A-Z0-9_]*)\s*[:=]\s*(["']?)([^\s"';|&]+)\2/gi,
   },
@@ -20,6 +24,8 @@ export function redactSensitive(text: string): string {
   for (const { kind, re } of PATTERNS) {
     if (kind === "env-assign") {
       out = out.replace(re, (_m, name, q, _val) => `${name}=${q}<REDACTED>${q}`);
+    } else if (kind === "sensitive-json") {
+      out = out.replace(re, (_m, prefix) => `${prefix}<REDACTED>`);
     } else {
       out = out.replace(re, `<REDACTED:${kind}>`);
     }

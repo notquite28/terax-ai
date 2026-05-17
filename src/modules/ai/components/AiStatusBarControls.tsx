@@ -16,21 +16,12 @@ import {
   ArrowDown01Icon,
   ArrowUpIcon,
   BrainIcon,
-  ChatGptIcon,
-  ClaudeIcon,
   Clock01Icon,
   CoinsDollarIcon,
-  ComputerIcon,
-  CpuIcon,
-  DeepseekIcon,
   FavouriteIcon,
   FlashIcon,
-  GlobeIcon,
-  GoogleGeminiIcon,
-  Grok02Icon,
   Message01Icon,
   Mic01Icon,
-  PlugIcon,
   Search01Icon,
   Settings01Icon,
   StarIcon,
@@ -52,21 +43,9 @@ import {
 } from "../config";
 import { ACCEPTED_FILES, useComposer } from "../lib/composer";
 import { toggleFavoriteModel } from "../lib/modelPrefs";
+import { PROVIDER_ICON } from "../providerIcons";
 import { useChatStore } from "../store/chatStore";
 import { usePreferencesStore } from "@/modules/settings/preferences";
-
-const PROVIDER_ICON = {
-  openai: ChatGptIcon,
-  anthropic: ClaudeIcon,
-  google: GoogleGeminiIcon,
-  xai: Grok02Icon,
-  cerebras: CpuIcon,
-  groq: FlashIcon,
-  deepseek: DeepseekIcon,
-  openrouter: GlobeIcon,
-  "openai-compatible": PlugIcon,
-  lmstudio: ComputerIcon,
-} as const satisfies Record<ProviderId, typeof ChatGptIcon>;
 
 export function AiOpenButton({ onOpen }: { onOpen: () => void }) {
   return (
@@ -211,12 +190,19 @@ function ModelDropdown() {
   const [activeProvider, setActiveProvider] = useState<ProviderId | null>(null);
   const [tab, setTab] = useState<Tab>("all");
   const inputRef = useRef<HTMLInputElement>(null);
-  const currentProviderHasKey = providerNeedsKey(current.provider)
-    ? !!apiKeys[current.provider]
-    : true;
+  const chatgptConnected = useChatStore((s) => s.chatgptConnected);
 
-  const hasKeyFor = (id: ProviderId) =>
-    providerNeedsKey(id) ? !!apiKeys[id] : true;
+  const currentProviderHasKey =
+    current.provider === "chatgpt"
+      ? chatgptConnected
+      : providerNeedsKey(current.provider)
+        ? !!apiKeys[current.provider]
+        : true;
+
+  const hasKeyFor = (id: ProviderId) => {
+    if (id === "chatgpt") return chatgptConnected;
+    return providerNeedsKey(id) ? !!apiKeys[id] : true;
+  };
 
   const sortedProviders = useMemo(() => {
     const configured: (typeof PROVIDERS)[number][] = [];
@@ -226,7 +212,7 @@ function ModelDropdown() {
     }
     return { configured, unconfigured };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [apiKeys]);
+  }, [apiKeys, chatgptConnected]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

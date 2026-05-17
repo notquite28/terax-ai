@@ -30,6 +30,7 @@ import {
   type SessionMeta,
 } from "../lib/sessions";
 import { pushRecentModel } from "../lib/modelPrefs";
+import { redactSensitive } from "../lib/redact";
 import { createContextAwareTransport } from "../lib/transport";
 import type { ToolContext } from "../tools/tools";
 
@@ -111,6 +112,9 @@ type StoreState = {
   apiKeys: ProviderKeys;
   setApiKeys: (keys: ProviderKeys) => void;
   setApiKey: (provider: ProviderId, key: string | null) => void;
+
+  /** Cached OAuth status for ChatGPT — updated on app start and after login/logout. */
+  chatgptConnected: boolean;
 
   selectedModelId: ModelId;
   setSelectedModelId: (id: ModelId) => void;
@@ -285,9 +289,17 @@ function makeChat(sessionId: string): Chat<UIMessage> {
     messages: initialMessages,
     sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithApprovalResponses,
     onError: (e) => {
+      console.error(
+        "[AI] Chat error:",
+        redactSensitive(e instanceof Error ? e.message : String(e)),
+        isAPICallError(e)
+          ? { status: e.statusCode, url: e.url }
+          : undefined,
+      );
+      const msg = formatChatError(e);
       useChatStore.getState().patchAgentMeta({
         status: "error",
-        error: e instanceof Error ? e.message : String(e),
+        error: msg,
       });
     },
   });
@@ -309,6 +321,7 @@ export const useChatStore = create<StoreState>((set, get) => ({
   setApiKey: (provider, key) => {
     set({ apiKeys: { ...get().apiKeys, [provider]: key } });
   },
+  chatgptConnected: false,
 
   selectedModelId: DEFAULT_MODEL_ID,
   setSelectedModelId: (id) => {
@@ -515,9 +528,17 @@ export function getActiveProviderKey(): string | null {
 }
 
 export function hasKeyForModel(modelId: ModelId): boolean {
-  const { apiKeys } = useChatStore.getState();
+  const { apiKeys, chatgptConnected } = useChatStore.getState();
   const provider = getModel(modelId).provider;
+  if (provider === "chatgpt") return chatgptConnected;
   return providerNeedsKey(provider) ? !!apiKeys[provider] : true;
+}
+
+/** Check ChatGPT OAuth status and update the store. Called on app start and after OAuth changes. */
+export async function refreshChatGPTStatus(): Promise<void> {
+  const { getValidOAuthCredentials } = await import("../lib/oauth-storage");
+  const creds = await getValidOAuthCredentials();
+  useChatStore.setState({ chatgptConnected: !!creds });
 }
 
 export function getOrCreateChat(sessionId: string): Chat<UIMessage> {
@@ -541,7 +562,11 @@ export async function sendMessage(text: string): Promise<boolean> {
   const state = useChatStore.getState();
   const sessionId = state.activeSessionId;
   if (!sessionId) return false;
-  if (providerNeedsKey(getModel(state.selectedModelId).provider) && !getActiveProviderKey()) return false;
+  const provider = getModel(state.selectedModelId).provider;
+  if (provider === "chatgpt") {
+    await refreshChatGPTStatus();
+  }
+  if (!hasKeyForModel(state.selectedModelId)) return false;
   const c = getOrCreateChat(sessionId);
   await c.sendMessage({ text });
   return true;
@@ -551,4 +576,47 @@ export function stop(): void {
   const id = useChatStore.getState().activeSessionId;
   if (!id) return;
   void chats.get(id)?.stop();
+}
+
+type APICallErrorLike = Error & {
+  statusCode?: number;
+  responseBody?: unknown;
+  url?: string;
+};
+
+function isAPICallError(e: unknown): e is APICallErrorLike {
+  return (
+    e instanceof Error &&
+    "statusCode" in e &&
+    "responseBody" in e
+  );
+}
+
+function formatChatError(e: unknown): string {
+  if (!isAPICallError(e)) {
+    return e instanceof Error ? e.message : String(e);
+  }
+
+  const parts: string[] = [];
+  if (e.statusCode) parts.push(`HTTP ${e.statusCode}`);
+  if (e.message) parts.push(e.message);
+
+  if (e.responseBody) {
+    try {
+      const body =
+        typeof e.responseBody === "string"
+          ? JSON.parse(e.responseBody)
+          : e.responseBody;
+      const detail =
+        body?.error?.message ??
+        body?.error?.type ??
+        body?.detail ??
+        body?.message;
+      if (typeof detail === "string" && detail !== e.message) {
+        parts.push(detail);
+      }
+    } catch {}
+  }
+
+  return parts.length > 0 ? parts.join(" — ") : e.message || "API request failed";
 }

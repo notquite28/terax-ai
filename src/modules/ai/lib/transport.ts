@@ -3,6 +3,7 @@ import { type ModelId } from "../config";
 import { runAgentStream, type AgentUsageDelta } from "./agent";
 import type { ProviderKeys } from "./keyring";
 import { native } from "./native";
+import { redactSensitive } from "./redact";
 import type { ToolContext } from "../tools/tools";
 
 const TERAX_MD_MAX_BYTES = 32 * 1024;
@@ -71,28 +72,55 @@ export function createContextAwareTransport(deps: Deps) {
     const messagesForRun = envBlock
       ? injectEnvIntoLastUser(options.messages, envBlock)
       : options.messages;
-    const result = await runAgentStream({
-      keys: deps.getKeys(),
-      modelId: deps.getModelId(),
-      customInstructions: deps.getCustomInstructions(),
-      agentPersona: deps.getAgentPersona(),
-      toolContext: deps.toolContext,
-      onStep: deps.onStep,
-      onUsage: deps.onUsage,
-      onCompact: deps.onCompact,
-      onFinishMeta: deps.onFinishMeta,
-      lmstudioBaseURL: deps.getLmstudioBaseURL?.(),
-      lmstudioModelId: deps.getLmstudioModelId?.(),
-      openaiCompatibleBaseURL: deps.getOpenaiCompatibleBaseURL?.(),
-      openaiCompatibleModelId: deps.getOpenaiCompatibleModelId?.(),
-      planMode: deps.getPlanMode?.(),
-      projectMemory,
-      uiMessages: messagesForRun,
-      abortSignal: options.abortSignal,
-    });
-    return result.toUIMessageStream({
-      originalMessages: options.messages,
-    });
+    const modelId = deps.getModelId();
+    const isChatGPT = modelId.startsWith("chatgpt");
+    try {
+      const result = await runAgentStream({
+        keys: deps.getKeys(),
+        modelId,
+        customInstructions: deps.getCustomInstructions(),
+        agentPersona: deps.getAgentPersona(),
+        toolContext: deps.toolContext,
+        onStep: deps.onStep,
+        onUsage: deps.onUsage,
+        onCompact: deps.onCompact,
+        onFinishMeta: deps.onFinishMeta,
+        lmstudioBaseURL: deps.getLmstudioBaseURL?.(),
+        lmstudioModelId: deps.getLmstudioModelId?.(),
+        openaiCompatibleBaseURL: deps.getOpenaiCompatibleBaseURL?.(),
+        openaiCompatibleModelId: deps.getOpenaiCompatibleModelId?.(),
+        planMode: deps.getPlanMode?.(),
+        projectMemory,
+        uiMessages: messagesForRun,
+        abortSignal: options.abortSignal,
+      });
+      return result.toUIMessageStream({
+        originalMessages: options.messages,
+      });
+    } catch (e) {
+      if (isChatGPT) {
+        const detail =
+          e instanceof Error ? e.message : String(e);
+        console.error("[Codex] Transport error:", redactSensitive(detail));
+        if (
+          detail.includes("401") ||
+          detail.includes("403") ||
+          detail.includes("invalid_grant")
+        ) {
+          throw new Error(
+            "ChatGPT session expired. Open Settings → Models to log in again.",
+          );
+        }
+        const wrapped = new Error(
+          `ChatGPT Codex error: ${detail || "Unknown error — check DevTools console"}`,
+        );
+        if (e instanceof Error) {
+          (wrapped as Error & { cause?: unknown }).cause = e;
+        }
+        throw wrapped;
+      }
+      throw e;
+    }
   };
 
   return {

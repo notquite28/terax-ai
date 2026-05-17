@@ -4,7 +4,7 @@ Terax loads `TERAX.md` from the workspace root as agent memory (similar to AGENT
 
 ## Project
 
-**Terax** — open-source AI-native terminal emulator. Tauri 2 + Rust (`portable-pty`) backend, React 19 + TypeScript + xterm.js (webgl) client, BYOK AI via Vercel AI SDK v6.
+**Terax** — open-source AI-native terminal emulator. Tauri 2 + Rust (`portable-pty`) backend, React 19 + TypeScript + xterm.js (webgl) client, multi-provider AI via Vercel AI SDK v6.
 
 - Bundle id: `app.crynta.terax`
 - Package manager: **pnpm**
@@ -68,10 +68,12 @@ Each module is self-contained, exports a thin barrel via `index.ts`, and owns it
 
 ### AI subsystem (`src/modules/ai/`)
 
-BYOK. Multi-provider via `@ai-sdk/*`: **OpenAI, Anthropic, Google, Groq, xAI, Cerebras, OpenAI-compatible** (LM Studio for local/offline). Provider list in `config.ts` (`PROVIDERS`); model registry includes `DEFAULT_MODEL_ID` + `DEFAULT_AUTOCOMPLETE_MODEL`.
+Multi-provider via `@ai-sdk/*`: 11 providers total, including 9 BYOK providers (**OpenAI, Anthropic, Google, xAI, Cerebras, Groq, DeepSeek, OpenRouter, OpenAI-compatible**), keyless **LM Studio** for local/offline, and keyless **ChatGPT OAuth**. Provider list in `config.ts` (`PROVIDERS`); model registry includes `DEFAULT_MODEL_ID` + `DEFAULT_AUTOCOMPLETE_MODEL`.
 
 - **Key storage**: OS keychain via `keyring` (Rust). Frontend reads/writes through `secrets_*` commands. Service `KEYRING_SERVICE = "terax-ai"`. Never persist keys to disk, settings store, or `localStorage`.
-- **Agent** (`lib/agent.ts`): `Experimental_Agent` with `stopWhen: stepCountIs(MAX_AGENT_STEPS)` and the system prompt from `config.ts`. Provider branching happens here — keep the `Agent` / `DirectChatTransport` shape; the rest of the system depends on AI SDK v6 chat semantics.
+- **ChatGPT OAuth**: uses OAuth PKCE, not an API key. Frontend orchestrates via `oauth-flow.ts`, Rust runs the localhost callback server in `oauth.rs` on `localhost:1455` with fallback ports, and credentials are stored as a JSON blob in the OS keychain under `"chatgpt-oauth"`. `oauth-storage.ts` auto-refreshes tokens and serializes refreshes with a promise-chain mutex because refresh tokens are one-time use.
+- **Agent** (`lib/agent.ts`): `Experimental_Agent` with `stopWhen: stepCountIs(MAX_AGENT_STEPS)` and the system prompt from `config.ts`. Provider branching happens here — keep the `Agent` / `DirectChatTransport` shape; the rest of the system depends on AI SDK v6 chat semantics. ChatGPT models are `chatgpt-codex` → `gpt-5.5` and `chatgpt-codex-mini` → `gpt-5.3-codex`.
+- **Codex API**: ChatGPT calls `https://chatgpt.com/backend-api/codex/responses`, not `api.openai.com`. All Codex API calls route through `proxyFetch.ts` → Rust `net.rs` to bypass webview CORS. `codexFetch` enforces `store: false`, moves system/developer prompts to top-level `instructions`, and strips AI SDK `item_reference` entries because Codex has no persisted items to resolve.
 - **Sub-agents** (`agents/registry.ts`, `agents/runSubagent.ts`): named sub-agents with their own system prompts and tool subsets, invoked by the main agent via `run_subagent` tool.
 - **Sessions** (`lib/sessions.ts` + `store/chatStore.ts`): conversations are organized into named sessions, persisted via `tauri-plugin-store` at `terax-ai-sessions.json` (list + `activeId` + per-session `messages:<id>` keys). `chatStore.ts` keeps a module-scoped `Map<sessionId, Chat<UIMessage>>`; `getOrCreateChat(apiKey, sessionId)` lazily constructs a `Chat`, seeded with messages from a hydration map populated by `hydrateSessions()` (called once from `App.tsx`). `AgentRunBridge` mirrors active-session messages to disk on every change and auto-derives titles from the first user message. Switching the API key wipes the chat map; sessions persist.
 - **Composer** (`lib/composer.tsx`): React context providing shared input state (text, attachments, voice) for both the docked `AiInputBar` and any other surface. Attachments include image, text-file, and `selection` kinds — selections come from `useChatStore.attachSelection(text, source)` (drained into chips, not pasted into the textarea) and are wrapped as `<selection source="terminal|editor">…</selection>` blocks at submit. Composer derives `isBusy` from `agentMeta.status` so it can mount safely before sessions hydrate.

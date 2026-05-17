@@ -1,3 +1,15 @@
+import type { OAuthProviderConfig } from "./lib/oauth-types";
+
+export const CHATGPT_OAUTH_CONFIG: OAuthProviderConfig = {
+  clientId: "app_EMoamEEZ73f0CkXaXp7hrann",
+  authorizeUrl: "https://auth.openai.com/oauth/authorize",
+  tokenUrl: "https://auth.openai.com/oauth/token",
+  redirectUri: "http://localhost:1455/auth/callback",
+  scope:
+    "openid profile email offline_access api.connectors.read api.connectors.invoke",
+  jwtClaimPath: "https://api.openai.com/auth",
+};
+
 export const KEYRING_SERVICE = "terax-ai";
 
 export type ProviderId =
@@ -10,7 +22,8 @@ export type ProviderId =
   | "deepseek"
   | "openrouter"
   | "openai-compatible"
-  | "lmstudio";
+  | "lmstudio"
+  | "chatgpt";
 
 export type ProviderInfo = {
   id: ProviderId;
@@ -93,6 +106,13 @@ export const PROVIDERS: readonly ProviderInfo[] = [
     keyringAccount: "",
     keyPrefix: null,
     consoleUrl: "https://lmstudio.ai/docs/basics/server",
+  },
+  {
+    id: "chatgpt",
+    label: "ChatGPT",
+    keyringAccount: "chatgpt-oauth",
+    keyPrefix: null,
+    consoleUrl: "https://chatgpt.com",
   },
 ] as const;
 
@@ -502,6 +522,26 @@ export const MODELS = [
     tags: ["tools", "coding"],
   },
 
+  // ── ChatGPT (Codex via OAuth — ChatGPT Plus/Pro subscription) ────────────
+  {
+    id: "chatgpt-codex",
+    provider: "chatgpt",
+    label: "GPT-5.5 Codex",
+    hint: "ChatGPT",
+    description: "Frontier reasoning via ChatGPT subscription.",
+    capabilities: { intelligence: 5, speed: 3, cost: 5 },
+    tags: ["vision", "reasoning", "tools", "coding"],
+  },
+  {
+    id: "chatgpt-codex-mini",
+    provider: "chatgpt",
+    label: "GPT-5.3 Codex",
+    hint: "ChatGPT",
+    description: "Code-tuned model via ChatGPT subscription.",
+    capabilities: { intelligence: 4, speed: 4, cost: 5 },
+    tags: ["tools", "coding"],
+  },
+
   // ── Generic OpenAI-compatible (user-defined endpoint) ─────────────────────
   {
     id: "openai-compatible-custom",
@@ -579,6 +619,8 @@ export const MODEL_CONTEXT_LIMITS: Record<string, number> = {
   "z-ai/glm-4.6": 128_000,
   "openai-compatible-custom": 128_000,
   "lmstudio-local": 32_000,
+  "chatgpt-codex": 200_000,
+  "chatgpt-codex-mini": 200_000,
 };
 
 export function getModelContextLimit(modelId: string | undefined): number {
@@ -633,6 +675,7 @@ export function estimateCost(
 export const KEYLESS_PROVIDERS: readonly ProviderId[] = [
   "lmstudio",
   "openai-compatible",
+  "chatgpt",
 ] as const;
 
 export function providerNeedsKey(id: ProviderId): boolean {
@@ -663,6 +706,7 @@ export const DEFAULT_AUTOCOMPLETE_MODEL: Partial<Record<ProviderId, string>> = {
   deepseek: "deepseek-v4-flash",
   openrouter: "openai/gpt-5.4-mini",
   "openai-compatible": "",
+  chatgpt: "chatgpt-codex-mini",
 };
 
 /** Curated list of fast models suitable for inline completion (speed ≥ 4). */
