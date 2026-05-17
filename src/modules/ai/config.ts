@@ -4,7 +4,7 @@ export const CHATGPT_OAUTH_CONFIG: OAuthProviderConfig = {
   clientId: "app_EMoamEEZ73f0CkXaXp7hrann",
   authorizeUrl: "https://auth.openai.com/oauth/authorize",
   tokenUrl: "https://auth.openai.com/oauth/token",
-  redirectUri: "http://localhost:1455/auth/callback",
+  redirectUri: "http://127.0.0.1:1455/auth/callback",
   scope:
     "openid profile email offline_access api.connectors.read api.connectors.invoke",
   jwtClaimPath: "https://api.openai.com/auth",

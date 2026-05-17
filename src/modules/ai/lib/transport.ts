@@ -107,6 +107,51 @@ export function createContextAwareTransport(deps: Deps) {
           detail.includes("403") ||
           detail.includes("invalid_grant")
         ) {
+          // Attempt one automatic recovery: force-refresh the access token.
+          // getValidOAuthCredentials() will clear stale credentials on auth
+          // failure, updating the UI to show ChatGPT as disconnected.
+          const { getValidOAuthCredentials } = await import("./oauth-storage");
+          const recovered = await getValidOAuthCredentials();
+          if (recovered) {
+            // Credentials refreshed — retry the request once.
+            try {
+              const retryResult = await runAgentStream({
+                keys: deps.getKeys(),
+                modelId,
+                customInstructions: deps.getCustomInstructions(),
+                agentPersona: deps.getAgentPersona(),
+                toolContext: deps.toolContext,
+                onStep: deps.onStep,
+                onUsage: deps.onUsage,
+                onCompact: deps.onCompact,
+                onFinishMeta: deps.onFinishMeta,
+                lmstudioBaseURL: deps.getLmstudioBaseURL?.(),
+                lmstudioModelId: deps.getLmstudioModelId?.(),
+                openaiCompatibleBaseURL: deps.getOpenaiCompatibleBaseURL?.(),
+                openaiCompatibleModelId: deps.getOpenaiCompatibleModelId?.(),
+                planMode: deps.getPlanMode?.(),
+                projectMemory,
+                uiMessages: messagesForRun,
+                abortSignal: options.abortSignal,
+              });
+              return retryResult.toUIMessageStream({
+                originalMessages: options.messages,
+              });
+            } catch (retryErr) {
+              const retryDetail =
+                retryErr instanceof Error ? retryErr.message : String(retryErr);
+              if (
+                retryDetail.includes("401") ||
+                retryDetail.includes("403") ||
+                retryDetail.includes("invalid_grant")
+              ) {
+                throw new Error(
+                  "ChatGPT session expired. Open Settings → Models to log in again.",
+                );
+              }
+              throw retryErr;
+            }
+          }
           throw new Error(
             "ChatGPT session expired. Open Settings → Models to log in again.",
           );

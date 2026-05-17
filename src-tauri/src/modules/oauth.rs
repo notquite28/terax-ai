@@ -5,6 +5,7 @@
 //! Reports the code back to the frontend via a Tauri event.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -34,6 +35,9 @@ impl Default for OAuthState {
         }
     }
 }
+
+/// Shared handle to send the first terminal result out of the callback accept loop.
+type CallbackDoneTx = Arc<std::sync::Mutex<Option<oneshot::Sender<Result<(), String>>>>>;
 
 /// Start a one-shot OAuth callback server.
 ///
@@ -115,23 +119,23 @@ pub async fn oauth_stop_callback_server(state: tauri::State<'_, OAuthState>) -> 
     Ok(())
 }
 
-/// Try to bind on ports 1455–1460, returning the first success.
+/// Bind on port 1455 only.
 ///
-/// The OAuth redirect URI uses `localhost`. Some browsers prefer `::1` for
-/// that hostname, so also bind IPv6 loopback when the OS supports it. IPv4 is
-/// still required because it works everywhere and preserves the existing
-/// fallback semantics.
+/// The OAuth redirect URI is pre-registered with OpenAI as
+/// `http://127.0.0.1:1455/auth/callback`. Fallback ports would produce a
+/// redirect-URI mismatch at the authorization endpoint, so we fail fast if
+/// 1455 is occupied.
+///
+/// We bind both IPv4 (`127.0.0.1`) and IPv6 (`::1`) loopback when available
+/// to avoid browsers resolving `localhost` to the unbound address family.
+/// IPv4 is required; IPv6 is best-effort.
 async fn bind_with_fallback() -> Result<CallbackListeners, String> {
-    for port in 1455..=1460 {
-        match TcpListener::bind(("127.0.0.1", port)).await {
-            Ok(ipv4) => {
-                let ipv6 = TcpListener::bind(("::1", port)).await.ok();
-                return Ok(CallbackListeners { ipv4, ipv6, port });
-            }
-            Err(_) => continue,
-        }
-    }
-    Err("All OAuth callback ports (1455–1460) are in use".to_string())
+    let port: u16 = 1455;
+    let ipv4 = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("OAuth callback port 1455 is in use ({e}) — close the conflicting process and retry"))?;
+    let ipv6 = TcpListener::bind(("::1", port)).await.ok();
+    Ok(CallbackListeners { ipv4, ipv6, port })
 }
 
 enum CallbackOutcome {
@@ -140,32 +144,94 @@ enum CallbackOutcome {
 }
 
 /// Accept connections until a valid OAuth callback or OAuth error is received.
+///
+/// Each accepted connection is handled in a spawned task so that a stalled
+/// local connection (browser preconnect, probe, etc.) cannot block the accept
+/// loop from receiving the real browser redirect. The first terminal result
+/// (success or error) is sent through a oneshot channel.
 async fn handle_connections(
     listeners: CallbackListeners,
     expected_state: &str,
     app: &AppHandle,
 ) -> Result<(), String> {
-    loop {
-        let mut stream = accept_callback_connection(&listeners).await?;
-        match tokio::time::timeout(
-            CALLBACK_CONNECTION_TIMEOUT,
-            handle_callback_stream(&mut stream, expected_state, app),
-        )
-        .await
-        {
-            Ok(Ok(CallbackOutcome::Continue)) => continue,
-            Ok(Ok(CallbackOutcome::Done)) => return Ok(()),
-            Ok(Err(e)) => {
-                eprintln!("Ignoring malformed OAuth callback request: {e}");
-                let _ = send_response(&mut stream, 400, "Invalid OAuth callback request.").await;
+    let (done_tx, done_rx) = oneshot::channel::<Result<(), String>>();
+    let done_tx: CallbackDoneTx = Arc::new(std::sync::Mutex::new(Some(done_tx)));
+    let expected = expected_state.to_string();
+    let app_handle = app.clone();
+
+    // Spawn a task that accepts connections continuously, spawning a handler
+    // for each one. Only the first terminal result is forwarded.
+    let accept_task = tokio::spawn(async move {
+        loop {
+            let mut stream = match accept_callback_connection(&listeners).await {
+                Ok(s) => s,
+                Err(e) => {
+                    // Fatal accept error — send the error and stop.
+                    let _ = done_tx.lock().unwrap().take().map(|tx| tx.send(Err(e)));
+                    return;
+                }
+            };
+
+            let expected = expected.clone();
+            let app_handle = app_handle.clone();
+            let done_tx_clone = done_tx.clone();
+            let sender = {
+                let mut guard = done_tx.lock().unwrap();
+                guard.take() // Only the first connection gets the sender
+            };
+
+            if sender.is_none() {
+                // A terminal result was already sent — just drain extra connections.
                 continue;
             }
-            Err(_) => {
-                eprintln!("Ignoring timed-out OAuth callback connection");
-                let _ = send_response(&mut stream, 400, "Invalid OAuth callback request.").await;
-                continue;
-            }
+
+            tokio::spawn(async move {
+                let result = tokio::time::timeout(
+                    CALLBACK_CONNECTION_TIMEOUT,
+                    handle_callback_stream(&mut stream, &expected, &app_handle),
+                )
+                .await;
+
+                match result {
+                    Ok(Ok(CallbackOutcome::Continue)) => {
+                        // Not a terminal callback — put the sender back for the
+                        // next connection to use.
+                        let mut guard = done_tx_clone.lock().unwrap();
+                        *guard = Some(sender.unwrap());
+                    }
+                    Ok(Ok(CallbackOutcome::Done)) => {
+                        // Terminal success — send it (sender is consumed).
+                        let _ = sender.unwrap().send(Ok(()));
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("Ignoring malformed OAuth callback request: {e}");
+                        let _ =
+                            send_response(&mut stream, 400, "Invalid OAuth callback request.").await;
+                        // Put sender back — this wasn't the real callback.
+                        let mut guard = done_tx_clone.lock().unwrap();
+                        *guard = Some(sender.unwrap());
+                    }
+                    Err(_) => {
+                        eprintln!("Ignoring timed-out OAuth callback connection");
+                        let _ =
+                            send_response(&mut stream, 400, "Invalid OAuth callback request.").await;
+                        // Put sender back — timed-out probe.
+                        let mut guard = done_tx_clone.lock().unwrap();
+                        *guard = Some(sender.unwrap());
+                    }
+                }
+            });
         }
+    });
+
+    // Wait for the first terminal result.
+    let result = done_rx.await;
+    accept_task.abort(); // Stop accepting new connections.
+
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("OAuth callback accept loop ended unexpectedly".to_string()),
     }
 }
 

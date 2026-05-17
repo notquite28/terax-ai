@@ -37,21 +37,10 @@ async function runLoginWithChatGPT(): Promise<void> {
   // Step 1: Prepare PKCE + authorization URL
   const { verifier, state, url } = await prepareOAuthFlow(CHATGPT_OAUTH_CONFIG);
 
-  // Step 2: Start Rust callback server
-  const port = await invoke<number>("oauth_start_callback_server", {
+  // Step 2: Start Rust callback server (fails fast if port 1455 is in use)
+  await invoke<number>("oauth_start_callback_server", {
     expectedState: state,
   });
-
-  // Build the redirect URI with the actual port (in case of fallback)
-  const actualRedirectUri = `http://localhost:${port}/auth/callback`;
-
-  // Re-build the URL if the port changed from the default
-  let authUrl = url;
-  if (port !== 1455) {
-    const parsed = new URL(url);
-    parsed.searchParams.set("redirect_uri", actualRedirectUri);
-    authUrl = parsed.toString();
-  }
 
   // Step 3: Listen for the callback event
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -97,16 +86,13 @@ async function runLoginWithChatGPT(): Promise<void> {
     );
 
     // Step 4: Open browser to the authorization URL
-    await openUrl(authUrl);
+    await openUrl(url);
 
     // Step 5: Wait for callback (resolves when Rust emits the event)
     const code = await codePromise;
 
     // Step 6: Exchange code for tokens
-    const credentials = await exchangeCode(code, verifier, {
-      ...CHATGPT_OAUTH_CONFIG,
-      redirectUri: actualRedirectUri,
-    });
+    const credentials = await exchangeCode(code, verifier);
 
     // Step 7: Store in keychain
     await setOAuthCredentials(credentials);

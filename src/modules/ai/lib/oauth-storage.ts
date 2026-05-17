@@ -97,8 +97,19 @@ async function doRefresh(): Promise<OAuthCredentials | null> {
   // Token expired — try to refresh
   try {
     const newCreds = await refreshOAuthToken(creds.refresh, undefined, creds);
-    await setOAuthCredentials(newCreds);
-    return newCreds;
+
+    // Compare-before-write: only persist if the stored refresh token still
+    // matches the one we used for this refresh.  A new login may have replaced
+    // the credentials while we were awaiting the network call — overwriting
+    // would roll back to stale tokens.
+    const current = await getOAuthCredentials(true);
+    if (current && current.refresh === creds.refresh) {
+      await setOAuthCredentials(newCreds);
+      return newCreds;
+    }
+
+    // Credentials were replaced by a newer login — return whatever is current.
+    return current;
   } catch (error) {
     console.error(
       "OAuth token refresh failed:",
@@ -106,23 +117,15 @@ async function doRefresh(): Promise<OAuthCredentials | null> {
     );
     // Only clear credentials for structured auth failures. Network errors should
     // not wipe the session — the user can retry. Before clearing, re-read the
-    // keychain in case another window already rotated the one-time refresh token.
+    // keychain to make sure a new login hasn't replaced the stale credentials.
     if (error instanceof OAuthRequestError && error.isAuthFailure) {
       const latest = await getOAuthCredentials(true);
-      if (latest && Date.now() < latest.expires - 60_000) {
+
+      // A newer login may have already replaced the tokens — don't delete those.
+      if (latest && latest.refresh !== creds.refresh) {
         return latest;
       }
-      if (latest && latest.refresh !== creds.refresh) {
-        try {
-          const newCreds = await refreshOAuthToken(
-            latest.refresh,
-            undefined,
-            latest,
-          );
-          await setOAuthCredentials(newCreds);
-          return newCreds;
-        } catch {}
-      }
+
       await deleteOAuthCredentials();
     }
     return null;
