@@ -34,7 +34,7 @@ import { useMemo, useRef, useState } from "react";
 import {
   getModel,
   MODELS,
-  providerNeedsKey,
+  providerIsConfigured,
   PROVIDERS,
   type ModelCapabilities,
   type ModelId,
@@ -192,16 +192,13 @@ function ModelDropdown() {
   const inputRef = useRef<HTMLInputElement>(null);
   const chatgptConnected = useChatStore((s) => s.chatgptConnected);
 
-  const currentProviderHasKey =
-    current.provider === "chatgpt"
-      ? chatgptConnected
-      : providerNeedsKey(current.provider)
-        ? !!apiKeys[current.provider]
-        : true;
+  const currentProviderHasKey = providerIsConfigured(current.provider, {
+    keys: apiKeys,
+    chatgptConnected,
+  });
 
   const hasKeyFor = (id: ProviderId) => {
-    if (id === "chatgpt") return chatgptConnected;
-    return providerNeedsKey(id) ? !!apiKeys[id] : true;
+    return providerIsConfigured(id, { keys: apiKeys, chatgptConnected });
   };
 
   const sortedProviders = useMemo(() => {

@@ -44,19 +44,70 @@ async function readOAuthError(
  * Prepare an OAuth authorization flow:
  * 1. Generate PKCE verifier + challenge
  * 2. Generate random state
- * 3. Build the full authorization URL
  */
 export async function prepareOAuthFlow(
-  config: OAuthProviderConfig = CHATGPT_OAUTH_CONFIG,
-  originator = "terax",
-): Promise<{ verifier: string; state: string; url: string }> {
+): Promise<{ verifier: string; state: string; challenge: string }> {
   const { verifier, challenge } = await generatePKCE();
   const state = generateState();
 
+  return {
+    verifier,
+    state,
+    challenge,
+  };
+}
+
+type OAuthTokenJson = {
+  id_token?: string;
+  access_token?: string;
+  refresh_token?: string;
+  expires_in?: number;
+  account_id?: string;
+  chatgpt_account_id?: string;
+};
+
+function parseOAuthCredentials(
+  json: OAuthTokenJson,
+  config: OAuthProviderConfig,
+  previous?: Pick<OAuthCredentials, "id" | "accountId">,
+): OAuthCredentials {
+  if (
+    !json.access_token ||
+    !json.refresh_token ||
+    typeof json.expires_in !== "number"
+  ) {
+    throw new Error("OAuth token response missing required fields");
+  }
+
+  const idToken = json.id_token ?? previous?.id;
+  const accountId =
+    (idToken ? extractAccountId(idToken, config.jwtClaimPath) : null) ??
+    extractAccountId(json.access_token, config.jwtClaimPath) ??
+    json.chatgpt_account_id ??
+    json.account_id ??
+    previous?.accountId ??
+    null;
+
+  return {
+    id: idToken,
+    access: json.access_token,
+    refresh: json.refresh_token,
+    expires: Date.now() + json.expires_in * 1000,
+    accountId,
+  };
+}
+
+export function buildOAuthAuthorizeUrl(
+  config: OAuthProviderConfig,
+  state: string,
+  challenge: string,
+  originator = "terax",
+  redirectUri = config.redirectUri,
+): string {
   const url = new URL(config.authorizeUrl);
   url.searchParams.set("response_type", "code");
   url.searchParams.set("client_id", config.clientId);
-  url.searchParams.set("redirect_uri", config.redirectUri);
+  url.searchParams.set("redirect_uri", redirectUri);
   url.searchParams.set("scope", config.scope);
   url.searchParams.set("code_challenge", challenge);
   url.searchParams.set("code_challenge_method", "S256");
@@ -65,7 +116,7 @@ export async function prepareOAuthFlow(
   url.searchParams.set("codex_cli_simplified_flow", "true");
   url.searchParams.set("originator", originator);
 
-  return { verifier, state, url: url.toString() };
+  return url.toString();
 }
 
 /**
@@ -76,6 +127,7 @@ export async function exchangeCode(
   code: string,
   verifier: string,
   config: OAuthProviderConfig = CHATGPT_OAUTH_CONFIG,
+  redirectUri = config.redirectUri,
 ): Promise<OAuthCredentials> {
   const response = await proxyFetch(config.tokenUrl, {
     method: "POST",
@@ -85,7 +137,7 @@ export async function exchangeCode(
       client_id: config.clientId,
       code,
       code_verifier: verifier,
-      redirect_uri: config.redirectUri,
+      redirect_uri: redirectUri,
     }),
   });
 
@@ -93,39 +145,7 @@ export async function exchangeCode(
     throw await readOAuthError(response, "Token exchange failed");
   }
 
-  const json = (await response.json()) as {
-    id_token?: string;
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
-    account_id?: string;
-    chatgpt_account_id?: string;
-  };
-
-  if (
-    !json.access_token ||
-    !json.refresh_token ||
-    typeof json.expires_in !== "number"
-  ) {
-    throw new Error("Token exchange response missing required fields");
-  }
-
-  const accountId =
-    (json.id_token
-      ? extractAccountId(json.id_token, config.jwtClaimPath)
-      : null) ??
-    extractAccountId(json.access_token, config.jwtClaimPath) ??
-    json.chatgpt_account_id ??
-    json.account_id ??
-    null;
-
-  return {
-    id: json.id_token,
-    access: json.access_token,
-    refresh: json.refresh_token,
-    expires: Date.now() + json.expires_in * 1000,
-    accountId,
-  };
+  return parseOAuthCredentials((await response.json()) as OAuthTokenJson, config);
 }
 
 /**
@@ -151,37 +171,9 @@ export async function refreshOAuthToken(
     throw await readOAuthError(response, "Token refresh failed");
   }
 
-  const json = (await response.json()) as {
-    id_token?: string;
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
-    account_id?: string;
-    chatgpt_account_id?: string;
-  };
-
-  if (
-    !json.access_token ||
-    !json.refresh_token ||
-    typeof json.expires_in !== "number"
-  ) {
-    throw new Error("Token refresh response missing required fields");
-  }
-
-  const idToken = json.id_token ?? previous?.id;
-  const accountId =
-    (idToken ? extractAccountId(idToken, config.jwtClaimPath) : null) ??
-    extractAccountId(json.access_token, config.jwtClaimPath) ??
-    json.chatgpt_account_id ??
-    json.account_id ??
-    previous?.accountId ??
-    null;
-
-  return {
-    id: idToken,
-    access: json.access_token,
-    refresh: json.refresh_token,
-    expires: Date.now() + json.expires_in * 1000,
-    accountId,
-  };
+  return parseOAuthCredentials(
+    (await response.json()) as OAuthTokenJson,
+    config,
+    previous,
+  );
 }

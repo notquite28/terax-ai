@@ -14,6 +14,11 @@ const OAUTH_KEYRING_ACCOUNT = "chatgpt-oauth";
 let refreshLock: Promise<OAuthCredentials | null> = Promise.resolve(null);
 let cachedCredentials: OAuthCredentials | null | undefined;
 
+type ValidOAuthOptions = {
+  forceTokenRefresh?: boolean;
+  forceStorageRead?: boolean;
+};
+
 /** Read stored OAuth credentials from the OS keychain. */
 export async function getOAuthCredentials(
   forceRefresh = false,
@@ -66,31 +71,23 @@ async function deleteOAuthCredentials(): Promise<null> {
   return null;
 }
 
-/**
- * Get a valid (non-expired) access token, refreshing if necessary.
- *
- * 1. Check if token is expired
- * 2. If expired, refresh using the refresh token
- * 3. Store the new credentials
- * 4. Return the new access token
- *
- * Returns null if no credentials exist or refresh fails.
- */
-export function getValidAccessToken(): Promise<string | null> {
-  return getValidOAuthCredentials().then((creds) => creds?.access ?? null);
-}
-
-export function getValidOAuthCredentials(): Promise<OAuthCredentials | null> {
-  refreshLock = refreshLock.then(() => doRefresh()).catch(() => null);
+export function getValidOAuthCredentials(
+  options: ValidOAuthOptions = {},
+): Promise<OAuthCredentials | null> {
+  refreshLock = refreshLock
+    .then(() => doRefresh(options))
+    .catch(() => null);
   return refreshLock;
 }
 
-async function doRefresh(): Promise<OAuthCredentials | null> {
-  const creds = await getOAuthCredentials();
+async function doRefresh(
+  options: ValidOAuthOptions,
+): Promise<OAuthCredentials | null> {
+  const creds = await getOAuthCredentials(options.forceStorageRead);
   if (!creds) return null;
 
   // Not expired yet (with 60s buffer) — return as-is
-  if (Date.now() < creds.expires - 60_000) {
+  if (!options.forceTokenRefresh && Date.now() < creds.expires - 60_000) {
     return creds;
   }
 

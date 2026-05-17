@@ -67,6 +67,119 @@ export type BuildModelOptions = {
 const MODEL_CACHE_CAP = 32;
 const modelCache = new Map<string, LanguageModel>();
 
+function rewriteCodexRequestBody(bodyText: string | undefined): string | undefined {
+  if (!bodyText) return bodyText;
+
+  try {
+    const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+    if (!Array.isArray(parsed.input)) return bodyText;
+
+    // Extract system/developer messages from input -> instructions.
+    const instructions: string[] = [];
+    const filteredInput = parsed.input.filter((item: unknown) => {
+      if (
+        typeof item === "object" &&
+        item !== null &&
+        "role" in item &&
+        (item.role === "developer" || item.role === "system")
+      ) {
+        instructions.push(
+          typeof (item as Record<string, unknown>).content === "string"
+            ? ((item as Record<string, unknown>).content as string)
+            : JSON.stringify((item as Record<string, unknown>).content),
+        );
+        return false;
+      }
+      return true;
+    });
+
+    if (instructions.length > 0) {
+      parsed.instructions = instructions.join("\n\n");
+    }
+
+    parsed.input = filteredInput.filter(
+      (item: unknown) =>
+        !(
+          typeof item === "object" &&
+          item !== null &&
+          "type" in item &&
+          (item as Record<string, unknown>).type === "item_reference"
+        ),
+    );
+
+    parsed.store = false;
+    parsed.stream = true;
+    parsed.tool_choice = parsed.tool_choice ?? "auto";
+    parsed.parallel_tool_calls = parsed.parallel_tool_calls ?? true;
+    parsed.include = Array.from(
+      new Set([
+        ...((Array.isArray(parsed.include) ? parsed.include : []) as string[]),
+        "reasoning.encrypted_content",
+      ]),
+    );
+    parsed.text = {
+      ...(typeof parsed.text === "object" && parsed.text !== null
+        ? parsed.text
+        : {}),
+      verbosity:
+        typeof (parsed.text as { verbosity?: unknown } | undefined)?.verbosity ===
+        "string"
+          ? (parsed.text as { verbosity: string }).verbosity
+          : "low",
+    };
+    parsed.reasoning = {
+      ...(typeof parsed.reasoning === "object" && parsed.reasoning !== null
+        ? parsed.reasoning
+        : {}),
+      summary:
+        typeof (parsed.reasoning as { summary?: unknown } | undefined)
+          ?.summary === "string"
+          ? (parsed.reasoning as { summary: string }).summary
+          : "auto",
+    };
+
+    return JSON.stringify(parsed);
+  } catch {
+    return bodyText;
+  }
+}
+
+function newCodexRequestId(): string {
+  return typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `terax_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+}
+
+function createCodexFetch(): typeof fetch {
+  return async (input, init) => {
+    const bodyText =
+      typeof init?.body === "string"
+        ? init.body
+        : init?.body
+          ? await new Response(init.body).text()
+          : undefined;
+
+    const headers = new Headers(init?.headers);
+    headers.set("x-client-request-id", newCodexRequestId());
+
+    const resp = await localProxyFetch(input, {
+      ...init,
+      headers,
+      body: rewriteCodexRequestBody(bodyText),
+    });
+
+    if (!resp.ok) {
+      const text = await resp.clone().text().catch(() => "");
+      console.error(
+        `[Codex] API error ${resp.status}:`,
+        redactSensitive(text).slice(0, 500),
+      );
+    }
+
+    return resp;
+  };
+}
+
 function cacheModel(key: string, model: LanguageModel): void {
   if (modelCache.has(key)) modelCache.delete(key);
   modelCache.set(key, model);
@@ -211,86 +324,6 @@ export async function buildLanguageModel(
       };
       const apiModelId = CODEX_MODEL_MAP[resolvedModelId] ?? resolvedModelId;
 
-      const codexFetch = async (
-        input: RequestInfo | URL,
-        init?: RequestInit,
-      ): Promise<Response> => {
-        const bodyText =
-          typeof init?.body === "string"
-            ? init.body
-            : init?.body
-              ? await new Response(init.body).text()
-              : undefined;
-
-        let modifiedBody = bodyText;
-        if (bodyText) {
-          try {
-            const parsed = JSON.parse(bodyText);
-            if (Array.isArray(parsed.input)) {
-              // Extract system/developer messages from input → instructions
-              const instructions: string[] = [];
-              const filteredInput = parsed.input.filter((item: unknown) => {
-                if (
-                  typeof item === "object" &&
-                  item !== null &&
-                  "role" in item &&
-                  (item.role === "developer" || item.role === "system")
-                ) {
-                  instructions.push(
-                    typeof (item as Record<string, unknown>).content === "string"
-                      ? ((item as Record<string, unknown>).content as string)
-                      : JSON.stringify((item as Record<string, unknown>).content),
-                  );
-                  return false;
-                }
-                return true;
-              });
-
-              if (instructions.length > 0) {
-                parsed.instructions = instructions.join("\n\n");
-              }
-              const noRefs = filteredInput.filter(
-                (item: unknown) =>
-                  !(
-                    typeof item === "object" &&
-                    item !== null &&
-                    "type" in item &&
-                    (item as Record<string, unknown>).type === "item_reference"
-                  ),
-              );
-
-              // Do not filter `function_call_output` entries here. In multi-step
-              // runs, the matching `function_call` can live in earlier conversation
-              // state and may not be present in the current request payload. Dropping
-              // those outputs silently loses tool results and can make the agent loop.
-              parsed.input = noRefs;
-
-              parsed.store = false;
-              parsed.include = ["reasoning.encrypted_content"];
-
-              modifiedBody = JSON.stringify(parsed);
-            }
-          } catch {
-            // Not JSON — pass through unchanged
-          }
-        }
-
-        const resp = await localProxyFetch(input, {
-          ...init,
-          body: modifiedBody,
-        });
-
-        if (!resp.ok) {
-          const text = await resp.clone().text().catch(() => "");
-          console.error(
-            `[Codex] API error ${resp.status}:`,
-            redactSensitive(text).slice(0, 500),
-          );
-        }
-
-        return resp;
-      };
-
       built = createOpenAI({
         baseURL: "https://chatgpt.com/backend-api/codex",
         apiKey: accessToken,
@@ -300,7 +333,7 @@ export async function buildLanguageModel(
           "OpenAI-Beta": "responses=experimental",
           "accept": "text/event-stream",
         },
-        fetch: codexFetch,
+        fetch: createCodexFetch(),
       })(apiModelId);
 
       // Do NOT cache — access tokens rotate frequently (hourly).
@@ -349,6 +382,9 @@ function buildModel(
 const PLAN_MODE_PROMPT = `## PLAN MODE — ACTIVE
 Mutating tools (write_file, edit, multi_edit, create_directory) will queue their changes for the user to review as a single diff. Do NOT execute bash_run or bash_background while plan mode is active — restrict yourself to reads (read_file, grep, glob, list_directory) and the queued mutations. After queueing the full set of edits, stop and return a brief summary; do not continue acting until the user has accepted/rejected.`;
 
+const CHATGPT_CODEX_PROMPT = `## CHATGPT SUBSCRIPTION MODE
+You are running inside Terax, not Codex CLI. Use only the Terax tools listed above; do not assume Codex CLI tools, sandbox commands, patch helpers, or hidden filesystem APIs exist. For edits, use read_file first, then edit/multi_edit/write_file as appropriate.`;
+
 function buildStableSystem(
   modelId: ModelId,
   persona: { name: string; instructions: string } | null,
@@ -366,7 +402,8 @@ function buildStableSystem(
     projectMemory && projectMemory.trim().length > 0
       ? `\n\n## PROJECT — TERAX.md\n${projectMemory.trim()}`
       : "";
-  return `${base}${memoryBlock}${personaBlock}${customBlock}`;
+  const chatgptBlock = getModel(modelId).provider === "chatgpt" ? `\n\n${CHATGPT_CODEX_PROMPT}` : "";
+  return `${base}${chatgptBlock}${memoryBlock}${personaBlock}${customBlock}`;
 }
 
 // OpenAI / Gemini / DeepSeek apply prefix caching automatically; only

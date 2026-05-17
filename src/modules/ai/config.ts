@@ -1,10 +1,19 @@
 import type { OAuthProviderConfig } from "./lib/oauth-types";
 
+export const CHATGPT_OAUTH_CALLBACK_PORTS = [1455, 1457] as const;
+export const CHATGPT_OAUTH_CALLBACK_PORT = CHATGPT_OAUTH_CALLBACK_PORTS[0];
+
+export function getChatGPTOAuthRedirectUri(
+  port: number = CHATGPT_OAUTH_CALLBACK_PORT,
+): string {
+  return `http://localhost:${port}/auth/callback`;
+}
+
 export const CHATGPT_OAUTH_CONFIG: OAuthProviderConfig = {
   clientId: "app_EMoamEEZ73f0CkXaXp7hrann",
   authorizeUrl: "https://auth.openai.com/oauth/authorize",
   tokenUrl: "https://auth.openai.com/oauth/token",
-  redirectUri: "http://127.0.0.1:1455/auth/callback",
+  redirectUri: getChatGPTOAuthRedirectUri(),
   scope:
     "openid profile email offline_access api.connectors.read api.connectors.invoke",
   jwtClaimPath: "https://api.openai.com/auth",
@@ -680,6 +689,17 @@ export const KEYLESS_PROVIDERS: readonly ProviderId[] = [
 
 export function providerNeedsKey(id: ProviderId): boolean {
   return !KEYLESS_PROVIDERS.includes(id);
+}
+
+export function providerIsConfigured(
+  id: ProviderId,
+  options: {
+    keys: Partial<Record<ProviderId, string | null>>;
+    chatgptConnected: boolean;
+  },
+): boolean {
+  if (id === "chatgpt") return options.chatgptConnected;
+  return providerNeedsKey(id) ? !!options.keys[id] : true;
 }
 
 /** True for providers that accept an API key — required *or* optional.

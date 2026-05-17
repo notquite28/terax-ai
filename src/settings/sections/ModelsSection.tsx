@@ -14,13 +14,16 @@ import {
   getAutocompleteEligibleModels,
   getModel,
   getProvider,
+  providerIsConfigured,
   providerNeedsKey,
-  providerSupportsKey,
   type ModelId,
   type ProviderId,
 } from "@/modules/ai/config";
 import { clearKey, getAllKeys, setKey } from "@/modules/ai/lib/keyring";
-import { getOAuthCredentials } from "@/modules/ai/lib/oauth-storage";
+import {
+  refreshChatGPTStatus,
+  useChatStore,
+} from "@/modules/ai/store/chatStore";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import {
   emitKeysChanged,
@@ -51,7 +54,7 @@ type KeysMap = Record<ProviderId, string | null>;
 
 export function ModelsSection() {
   const [keys, setKeys] = useState<KeysMap | null>(null);
-  const [chatgptConnected, setChatgptConnected] = useState(false);
+  const chatgptConnected = useChatStore((s) => s.chatgptConnected);
   const defaultModel = usePreferencesStore((s) => s.defaultModelId);
   const lmstudioModelId = usePreferencesStore((s) => s.lmstudioModelId);
   const openaiCompatModelId = usePreferencesStore(
@@ -64,9 +67,7 @@ export function ModelsSection() {
       void getAllKeys().then((nextKeys) => {
         if (alive) setKeys(nextKeys);
       });
-      void getOAuthCredentials(true).then((creds) => {
-        if (alive) setChatgptConnected(!!creds);
-      });
+      void refreshChatGPTStatus();
     };
 
     reload();
@@ -170,8 +171,7 @@ function DefaultModelBlock({
     if (modelId === "lmstudio-local") return !!lmstudioModelId.trim();
     if (modelId === "openai-compatible-custom")
       return !!openaiCompatModelId.trim();
-    if (providerId === "chatgpt") return chatgptConnected;
-    return providerNeedsKey(providerId) ? !!keys[providerId] : true;
+    return providerIsConfigured(providerId, { keys, chatgptConnected });
   };
 
   // Sort providers: configured (have key or are keyless) first, unconfigured last.
@@ -179,12 +179,7 @@ function DefaultModelBlock({
     const configured: typeof PROVIDERS[number][] = [];
     const unconfigured: typeof PROVIDERS[number][] = [];
     for (const p of PROVIDERS) {
-      const hasKey =
-        p.id === "chatgpt"
-          ? chatgptConnected
-          : providerNeedsKey(p.id)
-            ? !!keys[p.id]
-            : true;
+      const hasKey = providerIsConfigured(p.id, { keys, chatgptConnected });
       (hasKey ? configured : unconfigured).push(p);
     }
     return [...configured, ...unconfigured];
@@ -223,12 +218,10 @@ function DefaultModelBlock({
             {sortedProviders.map((p) => {
               const models = MODELS.filter((x) => x.provider === p.id);
               if (models.length === 0) return null;
-              const hasKey =
-                p.id === "chatgpt"
-                  ? chatgptConnected
-                  : providerNeedsKey(p.id)
-                    ? !!keys[p.id]
-                    : true;
+              const hasKey = providerIsConfigured(p.id, {
+                keys,
+                chatgptConnected,
+              });
               return (
                 <div key={p.id} className="px-1 pt-1.5 first:pt-1">
                   <div className="mb-0.5 flex items-center gap-1.5 px-2 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
@@ -557,14 +550,7 @@ function AutocompleteBlock({
     void setAutocompleteModelId(id);
   };
 
-  const hasKey =
-    provider === "chatgpt"
-      ? chatgptConnected
-      : providerSupportsKey(provider)
-        ? providerNeedsKey(provider)
-          ? !!keys[provider]
-          : true
-        : true;
+  const hasKey = providerIsConfigured(provider, { keys, chatgptConnected });
 
   // Group eligible models by provider for the dropdown.
   const grouped = useMemo(() => {
@@ -623,12 +609,10 @@ function AutocompleteBlock({
               {PROVIDERS.map((p) => {
                 const list = grouped.get(p.id);
                 if (!list || list.length === 0) return null;
-                const pHasKey =
-                  p.id === "chatgpt"
-                    ? chatgptConnected
-                    : providerNeedsKey(p.id)
-                      ? !!keys[p.id]
-                      : true;
+                const pHasKey = providerIsConfigured(p.id, {
+                  keys,
+                  chatgptConnected,
+                });
                 return (
                   <div key={p.id} className="px-1 pt-1.5 first:pt-1">
                     <div className="mb-0.5 flex items-center gap-1.5 px-2 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">

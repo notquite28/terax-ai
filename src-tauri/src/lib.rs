@@ -85,6 +85,7 @@ pub fn run() {
         .manage(shell::ShellState::default())
         .manage(secrets::SecretsState::default())
         .manage(oauth::OAuthState::default())
+        .manage(net::NetState::default())
         .invoke_handler(tauri::generate_handler![
             pty::pty_open,
             pty::pty_write,
@@ -123,8 +124,10 @@ pub fn run() {
             net::lm_ping,
             net::ai_http_request,
             net::ai_http_stream,
+            net::ai_http_cancel,
             oauth::oauth_start_callback_server,
             oauth::oauth_stop_callback_server,
+            oauth::oauth_callback_port_available,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

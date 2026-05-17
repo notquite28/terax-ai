@@ -609,11 +609,13 @@ const RenderedPart = memo(function RenderedPart({
   }
 
   if (part.type === "reasoning") {
+    const text = (part as unknown as { text?: string }).text ?? "";
+    if (!text.trim()) return null;
     return (
       <Reasoning>
         <ReasoningTrigger />
         <ReasoningContent>
-          {(part as unknown as { text: string }).text}
+          {text}
         </ReasoningContent>
       </Reasoning>
     );

@@ -1,7 +1,7 @@
 //! OAuth callback server for the PKCE authorization code flow.
 //!
-//! Starts a temporary HTTP server on `localhost:1455` (with fallback to
-//! 1456–1460) to receive the authorization code redirect from the browser.
+//! Starts a temporary HTTP server on a registered localhost callback port to
+//! receive the authorization code redirect from the browser.
 //! Reports the code back to the frontend via a Tauri event.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
 const CALLBACK_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const CALLBACK_PORTS: [u16; 2] = [1455, 1457];
 
 struct CallbackListeners {
     ipv4: TcpListener,
@@ -41,8 +42,7 @@ type CallbackDoneTx = Arc<std::sync::Mutex<Option<oneshot::Sender<Result<(), Str
 
 /// Start a one-shot OAuth callback server.
 ///
-/// Listens on IPv4 and, when available, IPv6 loopback starting at port 1455,
-/// falling back to 1456–1460.
+/// Listens on IPv4 and, when available, IPv6 loopback on a registered callback port.
 /// When the browser redirects with `?code=...&state=...`:
 ///   1. Validates the `state` parameter.
 ///   2. Returns a success/error HTML page to the browser.
@@ -55,17 +55,22 @@ pub async fn oauth_start_callback_server(
     state: tauri::State<'_, OAuthState>,
     expected_state: String,
 ) -> Result<u16, String> {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    {
+        let mut guard = state.shutdown_tx.lock().await;
+        // If a previous server is still running, shut it down before binding
+        // the fixed callback port again.
+        if let Some(old_tx) = guard.take() {
+            let _ = old_tx.send(());
+        }
+    }
+
     let listeners = bind_with_fallback().await?;
     let port = listeners.port;
 
     let generation = state.generation.fetch_add(1, Ordering::Relaxed) + 1;
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     {
         let mut guard = state.shutdown_tx.lock().await;
-        // If a previous server is still running, shut it down first.
-        if let Some(old_tx) = guard.take() {
-            let _ = old_tx.send(());
-        }
         *guard = Some(shutdown_tx);
     }
 
@@ -94,7 +99,7 @@ pub async fn oauth_start_callback_server(
                 eprintln!("OAuth callback server error: {e}");
                 let _ = app_handle.emit(
                     "terax://oauth-callback",
-                    serde_json::json!({ "error": "OAuth callback failed" }),
+                    serde_json::json!({ "error": "OAuth callback failed", "state": expected }),
                 );
             }
         }
@@ -119,22 +124,81 @@ pub async fn oauth_stop_callback_server(state: tauri::State<'_, OAuthState>) -> 
     Ok(())
 }
 
-/// Bind on port 1455 only.
+#[tauri::command]
+pub async fn oauth_callback_port_available() -> bool {
+    for port in CALLBACK_PORTS {
+        if can_bind_callback_port(port).await {
+            return true;
+        }
+    }
+    false
+}
+
+async fn can_bind_callback_port(port: u16) -> bool {
+    let Ok(ipv4) = TcpListener::bind(("127.0.0.1", port)).await else {
+        return false;
+    };
+
+    match TcpListener::bind(("::1", port)).await {
+        Ok(ipv6) => {
+            drop(ipv6);
+            drop(ipv4);
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => true,
+        Err(_) => false,
+    }
+}
+
+/// Bind on one of the registered callback ports.
 ///
-/// The OAuth redirect URI is pre-registered with OpenAI as
-/// `http://127.0.0.1:1455/auth/callback`. Fallback ports would produce a
-/// redirect-URI mismatch at the authorization endpoint, so we fail fast if
-/// 1455 is occupied.
+/// OpenAI requires the callback URI to exactly match a pre-registered redirect
+/// URI, so we can only use ports that are on the Codex OAuth allow-list. We try
+/// the preferred port first, then the registered fallback.
 ///
 /// We bind both IPv4 (`127.0.0.1`) and IPv6 (`::1`) loopback when available
-/// to avoid browsers resolving `localhost` to the unbound address family.
-/// IPv4 is required; IPv6 is best-effort.
+/// to avoid browsers resolving `localhost` to the wrong address family. IPv4 is
+/// required; IPv6 may be unavailable on some hosts, but if it exists and is in
+/// use we reject the port instead of advertising an unsafe `localhost` URI.
 async fn bind_with_fallback() -> Result<CallbackListeners, String> {
-    let port: u16 = 1455;
-    let ipv4 = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .map_err(|e| format!("OAuth callback port 1455 is in use ({e}) — close the conflicting process and retry"))?;
-    let ipv6 = TcpListener::bind(("::1", port)).await.ok();
+    let mut last_error = None;
+    for port in CALLBACK_PORTS {
+        match bind_port_with_retry(port).await {
+            Ok(listeners) => return Ok(listeners),
+            Err(e) => last_error = Some(e),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        "OAuth callback ports are unavailable — close the conflicting process and retry".to_string()
+    }))
+}
+
+async fn bind_port_with_retry(port: u16) -> Result<CallbackListeners, String> {
+    let mut attempt = 0;
+    let ipv4 = loop {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => break listener,
+            Err(e) => {
+                if attempt >= 9 {
+                    return Err(format!(
+                        "OAuth callback port {port} is in use ({e}) — close the conflicting process and retry"
+                    ));
+                }
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    };
+    let ipv6 = match TcpListener::bind(("::1", port)).await {
+        Ok(listener) => Some(listener),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => None,
+        Err(e) => {
+            return Err(format!(
+                "OAuth callback port {port} is in use on IPv6 loopback ({e}) — close the conflicting process and retry"
+            ));
+        }
+    };
     Ok(CallbackListeners { ipv4, ipv6, port })
 }
 
@@ -174,16 +238,7 @@ async fn handle_connections(
 
             let expected = expected.clone();
             let app_handle = app_handle.clone();
-            let done_tx_clone = done_tx.clone();
-            let sender = {
-                let mut guard = done_tx.lock().unwrap();
-                guard.take() // Only the first connection gets the sender
-            };
-
-            if sender.is_none() {
-                // A terminal result was already sent — just drain extra connections.
-                continue;
-            }
+            let done_tx = done_tx.clone();
 
             tokio::spawn(async move {
                 let result = tokio::time::timeout(
@@ -193,31 +248,19 @@ async fn handle_connections(
                 .await;
 
                 match result {
-                    Ok(Ok(CallbackOutcome::Continue)) => {
-                        // Not a terminal callback — put the sender back for the
-                        // next connection to use.
-                        let mut guard = done_tx_clone.lock().unwrap();
-                        *guard = Some(sender.unwrap());
-                    }
+                    Ok(Ok(CallbackOutcome::Continue)) => {}
                     Ok(Ok(CallbackOutcome::Done)) => {
-                        // Terminal success — send it (sender is consumed).
-                        let _ = sender.unwrap().send(Ok(()));
+                        complete_callback(&done_tx, Ok(()));
                     }
                     Ok(Err(e)) => {
                         eprintln!("Ignoring malformed OAuth callback request: {e}");
-                        let _ =
-                            send_response(&mut stream, 400, "Invalid OAuth callback request.").await;
-                        // Put sender back — this wasn't the real callback.
-                        let mut guard = done_tx_clone.lock().unwrap();
-                        *guard = Some(sender.unwrap());
+                        let _ = send_response(&mut stream, 400, "Invalid OAuth callback request.")
+                            .await;
                     }
                     Err(_) => {
                         eprintln!("Ignoring timed-out OAuth callback connection");
-                        let _ =
-                            send_response(&mut stream, 400, "Invalid OAuth callback request.").await;
-                        // Put sender back — timed-out probe.
-                        let mut guard = done_tx_clone.lock().unwrap();
-                        *guard = Some(sender.unwrap());
+                        let _ = send_response(&mut stream, 400, "Invalid OAuth callback request.")
+                            .await;
                     }
                 }
             });
@@ -232,6 +275,12 @@ async fn handle_connections(
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(e),
         Err(_) => Err("OAuth callback accept loop ended unexpectedly".to_string()),
+    }
+}
+
+fn complete_callback(done_tx: &CallbackDoneTx, result: Result<(), String>) {
+    if let Some(tx) = done_tx.lock().unwrap().take() {
+        let _ = tx.send(result);
     }
 }
 

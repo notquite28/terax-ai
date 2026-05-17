@@ -9,6 +9,8 @@ type AiStreamEvent =
 
 type RequestHeaders = Record<string, string>;
 
+const MAX_PENDING_STREAM_BYTES = 4 * 1024 * 1024;
+
 function headerInitToRecord(
   init: HeadersInit | undefined,
 ): RequestHeaders | undefined {
@@ -74,27 +76,66 @@ async function proxyFetchImpl(
     throw makeAbortError();
   }
 
+  const requestId = newProxyRequestId();
+
   return new Promise<Response>((resolve, reject) => {
     let resolved = false;
     let streamController: ReadableStreamDefaultController<Uint8Array> | null =
       null;
     let cancelled = false;
+    let ended = false;
+    let pendingBytes = 0;
+    const pendingChunks: Uint8Array[] = [];
+    const channel = new Channel<AiStreamEvent>();
 
-    const onAbort = () => {
+    const cancelRemote = () => {
+      void invoke("ai_http_cancel", { requestId }).catch(() => {});
+    };
+
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+      channel.onmessage = () => {};
+    };
+
+    const failStream = (error: Error | DOMException) => {
       cancelled = true;
+      cancelRemote();
+      pendingChunks.length = 0;
+      pendingBytes = 0;
+      cleanup();
       if (!resolved) {
-        reject(makeAbortError());
+        reject(error);
       } else if (streamController) {
         try {
-          streamController.error(makeAbortError());
+          streamController.error(error);
         } catch {
           /* already closed */
         }
       }
     };
+
+    const drainQueue = () => {
+      if (!streamController || cancelled) return;
+      while (
+        pendingChunks.length > 0 &&
+        (streamController.desiredSize ?? 1) > 0
+      ) {
+        const chunk = pendingChunks.shift();
+        if (!chunk) break;
+        pendingBytes -= chunk.byteLength;
+        streamController.enqueue(chunk);
+      }
+      if (ended && pendingChunks.length === 0) {
+        cleanup();
+        streamController.close();
+      }
+    };
+
+    const onAbort = () => {
+      failStream(makeAbortError());
+    };
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    const channel = new Channel<AiStreamEvent>();
     channel.onmessage = (event) => {
       if (cancelled) return;
       switch (event.kind) {
@@ -102,9 +143,13 @@ async function proxyFetchImpl(
           const stream = new ReadableStream<Uint8Array>({
             start(controller) {
               streamController = controller;
+              drainQueue();
             },
             cancel() {
-              cancelled = true;
+              failStream(makeAbortError());
+            },
+            pull() {
+              drainQueue();
             },
           });
           resolved = true;
@@ -117,36 +162,52 @@ async function proxyFetchImpl(
           break;
         }
         case "chunk": {
-          streamController?.enqueue(Uint8Array.from(event.bytes));
+          const chunk = Uint8Array.from(event.bytes);
+          pendingChunks.push(chunk);
+          pendingBytes += chunk.byteLength;
+          if (pendingBytes > MAX_PENDING_STREAM_BYTES) {
+            failStream(
+              new Error("AI stream buffer exceeded; cancelled slow consumer"),
+            );
+            return;
+          }
+          drainQueue();
           break;
         }
         case "end": {
-          streamController?.close();
+          ended = true;
+          drainQueue();
           break;
         }
         case "error": {
-          if (!resolved) {
-            reject(new Error(event.message));
-          } else {
-            streamController?.error(new Error(event.message));
-          }
+          failStream(new Error(event.message));
           break;
         }
       }
     };
 
     invoke("ai_http_stream", {
-      url,
-      method,
-      headers,
-      body,
-      allowPrivateNetwork,
+      request: {
+        url,
+        method,
+        headers,
+        body,
+        allowPrivateNetwork,
+        requestId,
+      },
       onEvent: channel,
     }).catch((e) => {
       if (resolved) return; // headers already arrived; chunk-side error wins
+      cleanup();
       reject(e instanceof Error ? e : new Error(String(e)));
     });
   });
+}
+
+function newProxyRequestId(): string {
+  return typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `terax_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 }
 
 function makeAbortError(): DOMException {

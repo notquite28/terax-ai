@@ -7,7 +7,7 @@ import { create } from "zustand";
 import {
   DEFAULT_MODEL_ID,
   getModel,
-  providerNeedsKey,
+  providerIsConfigured,
   type ModelId,
   type ProviderId,
 } from "../config";
@@ -530,14 +530,13 @@ export function getActiveProviderKey(): string | null {
 export function hasKeyForModel(modelId: ModelId): boolean {
   const { apiKeys, chatgptConnected } = useChatStore.getState();
   const provider = getModel(modelId).provider;
-  if (provider === "chatgpt") return chatgptConnected;
-  return providerNeedsKey(provider) ? !!apiKeys[provider] : true;
+  return providerIsConfigured(provider, { keys: apiKeys, chatgptConnected });
 }
 
 /** Check ChatGPT OAuth status and update the store. Called on app start and after OAuth changes. */
 export async function refreshChatGPTStatus(): Promise<void> {
   const { getValidOAuthCredentials } = await import("../lib/oauth-storage");
-  const creds = await getValidOAuthCredentials();
+  const creds = await getValidOAuthCredentials({ forceStorageRead: true });
   useChatStore.setState({ chatgptConnected: !!creds });
 }
 

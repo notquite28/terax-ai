@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -8,6 +9,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
+use tokio::sync::{Mutex, Notify};
 
 const HEADER_BLOCKLIST: &[&str] = &[
     "host",
@@ -21,6 +23,26 @@ const HEADER_BLOCKLIST: &[&str] = &[
     "trailer",
     "expect",
 ];
+
+#[derive(Default)]
+pub struct NetState {
+    cancellations: Mutex<HashMap<String, Arc<CancelHandle>>>,
+}
+
+struct CancelHandle {
+    notify: Notify,
+}
+
+#[tauri::command]
+pub async fn ai_http_cancel(
+    request_id: String,
+    state: tauri::State<'_, NetState>,
+) -> Result<(), String> {
+    if let Some(handle) = state.cancellations.lock().await.remove(&request_id) {
+        handle.notify.notify_waiters();
+    }
+    Ok(())
+}
 
 fn is_blocked_host_name(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
@@ -314,17 +336,25 @@ pub enum AiStreamEvent {
     },
 }
 
-#[tauri::command]
-pub async fn ai_http_stream(
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiHttpStreamRequest {
     url: String,
     method: String,
     headers: Option<HashMap<String, String>>,
     body: Option<Vec<u8>>,
     allow_private_network: Option<bool>,
+    request_id: Option<String>,
+}
+
+#[tauri::command]
+pub async fn ai_http_stream(
+    state: tauri::State<'_, NetState>,
+    request: AiHttpStreamRequest,
     on_event: Channel<AiStreamEvent>,
 ) -> Result<(), String> {
-    let allow_private = allow_private_network.unwrap_or(false);
-    let parsed = match validate_url(&url, allow_private) {
+    let allow_private = request.allow_private_network.unwrap_or(false);
+    let parsed = match validate_url(&request.url, allow_private) {
         Ok(p) => p,
         Err(e) => {
             let _ = on_event.send(AiStreamEvent::Error { message: e.clone() });
@@ -338,10 +368,44 @@ pub async fn ai_http_stream(
 
     let client = build_safe_client(allow_private)?;
 
-    let req = build_request(&client, &method, parsed, headers, body)?;
-    let resp = match req.send().await {
+    let req = build_request(
+        &client,
+        &request.method,
+        parsed,
+        request.headers,
+        request.body,
+    )?;
+
+    let cancel_handle = if let Some(id) = request.request_id.as_deref() {
+        let handle = Arc::new(CancelHandle {
+            notify: Notify::new(),
+        });
+        state
+            .cancellations
+            .lock()
+            .await
+            .insert(id.to_string(), handle.clone());
+        Some((id.to_string(), handle))
+    } else {
+        None
+    };
+
+    let resp = if let Some((_, handle)) = cancel_handle.as_ref() {
+        tokio::select! {
+            r = req.send() => r,
+            _ = handle.notify.notified() => {
+                remove_cancel_handle(&state, &cancel_handle).await;
+                return Ok(());
+            }
+        }
+    } else {
+        req.send().await
+    };
+
+    let resp = match resp {
         Ok(r) => r,
         Err(e) => {
+            remove_cancel_handle(&state, &cancel_handle).await;
             let _ = on_event.send(AiStreamEvent::Error {
                 message: e.to_string(),
             });
@@ -354,7 +418,20 @@ pub async fn ai_http_stream(
     let _ = on_event.send(AiStreamEvent::Headers { status, headers });
 
     let mut stream = resp.bytes_stream();
-    while let Some(item) = stream.next().await {
+    loop {
+        let item = if let Some((_, handle)) = cancel_handle.as_ref() {
+            tokio::select! {
+                item = stream.next() => item,
+                _ = handle.notify.notified() => {
+                    remove_cancel_handle(&state, &cancel_handle).await;
+                    return Ok(());
+                }
+            }
+        } else {
+            stream.next().await
+        };
+
+        let Some(item) = item else { break };
         match item {
             Ok(chunk) => {
                 let bytes: Bytes = chunk;
@@ -365,10 +442,12 @@ pub async fn ai_http_stream(
                     .is_err()
                 {
                     // Channel dropped (frontend aborted) — stop streaming.
+                    remove_cancel_handle(&state, &cancel_handle).await;
                     return Ok(());
                 }
             }
             Err(e) => {
+                remove_cancel_handle(&state, &cancel_handle).await;
                 let _ = on_event.send(AiStreamEvent::Error {
                     message: e.to_string(),
                 });
@@ -377,6 +456,16 @@ pub async fn ai_http_stream(
         }
     }
 
+    remove_cancel_handle(&state, &cancel_handle).await;
     let _ = on_event.send(AiStreamEvent::End);
     Ok(())
+}
+
+async fn remove_cancel_handle(
+    state: &tauri::State<'_, NetState>,
+    cancel_handle: &Option<(String, Arc<CancelHandle>)>,
+) {
+    if let Some((id, _)) = cancel_handle {
+        state.cancellations.lock().await.remove(id);
+    }
 }

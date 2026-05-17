@@ -10,6 +10,23 @@ const TERAX_MD_MAX_BYTES = 32 * 1024;
 type MemoryCacheEntry = { content: string | null; mtime: number };
 const projectMemoryCache = new Map<string, MemoryCacheEntry>();
 
+function friendlyChatGPTError(detail: string): string {
+  if (/usage_limit_reached|usage_not_included|rate_limit_exceeded|429/i.test(detail)) {
+    return "You have hit your ChatGPT usage limit. Try again later or switch models.";
+  }
+  if (isChatGPTAuthFailure(detail)) {
+    return "ChatGPT session expired. Open Settings → Models to log in again.";
+  }
+  if (/Instructions are required/i.test(detail)) {
+    return "ChatGPT Codex rejected the request shape. Update Terax or switch models.";
+  }
+  return detail || "Unknown error — check DevTools console";
+}
+
+function isChatGPTAuthFailure(detail: string): boolean {
+  return /401|403|invalid_grant/i.test(detail);
+}
+
 async function readTeraxMd(workspaceRoot: string | null): Promise<string | null> {
   if (!workspaceRoot) return null;
   const path = `${workspaceRoot.replace(/\/$/, "")}/TERAX.md`;
@@ -74,7 +91,7 @@ export function createContextAwareTransport(deps: Deps) {
       : options.messages;
     const modelId = deps.getModelId();
     const isChatGPT = modelId.startsWith("chatgpt");
-    try {
+    const runOnce = async () => {
       const result = await runAgentStream({
         keys: deps.getKeys(),
         modelId,
@@ -97,54 +114,31 @@ export function createContextAwareTransport(deps: Deps) {
       return result.toUIMessageStream({
         originalMessages: options.messages,
       });
+    };
+
+    try {
+      return await runOnce();
     } catch (e) {
       if (isChatGPT) {
         const detail =
           e instanceof Error ? e.message : String(e);
         console.error("[Codex] Transport error:", redactSensitive(detail));
-        if (
-          detail.includes("401") ||
-          detail.includes("403") ||
-          detail.includes("invalid_grant")
-        ) {
-          // Attempt one automatic recovery: force-refresh the access token.
-          // getValidOAuthCredentials() will clear stale credentials on auth
-          // failure, updating the UI to show ChatGPT as disconnected.
-          const { getValidOAuthCredentials } = await import("./oauth-storage");
-          const recovered = await getValidOAuthCredentials();
+        if (isChatGPTAuthFailure(detail)) {
+          const { clearOAuthCredentials, getValidOAuthCredentials } = await import(
+            "./oauth-storage"
+          );
+          const recovered = await getValidOAuthCredentials({
+            forceStorageRead: true,
+            forceTokenRefresh: true,
+          });
           if (recovered) {
-            // Credentials refreshed — retry the request once.
             try {
-              const retryResult = await runAgentStream({
-                keys: deps.getKeys(),
-                modelId,
-                customInstructions: deps.getCustomInstructions(),
-                agentPersona: deps.getAgentPersona(),
-                toolContext: deps.toolContext,
-                onStep: deps.onStep,
-                onUsage: deps.onUsage,
-                onCompact: deps.onCompact,
-                onFinishMeta: deps.onFinishMeta,
-                lmstudioBaseURL: deps.getLmstudioBaseURL?.(),
-                lmstudioModelId: deps.getLmstudioModelId?.(),
-                openaiCompatibleBaseURL: deps.getOpenaiCompatibleBaseURL?.(),
-                openaiCompatibleModelId: deps.getOpenaiCompatibleModelId?.(),
-                planMode: deps.getPlanMode?.(),
-                projectMemory,
-                uiMessages: messagesForRun,
-                abortSignal: options.abortSignal,
-              });
-              return retryResult.toUIMessageStream({
-                originalMessages: options.messages,
-              });
+              return await runOnce();
             } catch (retryErr) {
               const retryDetail =
                 retryErr instanceof Error ? retryErr.message : String(retryErr);
-              if (
-                retryDetail.includes("401") ||
-                retryDetail.includes("403") ||
-                retryDetail.includes("invalid_grant")
-              ) {
+              if (isChatGPTAuthFailure(retryDetail)) {
+                await clearOAuthCredentials();
                 throw new Error(
                   "ChatGPT session expired. Open Settings → Models to log in again.",
                 );
@@ -156,9 +150,7 @@ export function createContextAwareTransport(deps: Deps) {
             "ChatGPT session expired. Open Settings → Models to log in again.",
           );
         }
-        const wrapped = new Error(
-          `ChatGPT Codex error: ${detail || "Unknown error — check DevTools console"}`,
-        );
+        const wrapped = new Error(`ChatGPT Codex error: ${friendlyChatGPTError(detail)}`);
         if (e instanceof Error) {
           (wrapped as Error & { cause?: unknown }).cause = e;
         }
